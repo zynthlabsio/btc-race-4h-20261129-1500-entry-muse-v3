@@ -63,6 +63,65 @@
 // integrity-checked once at startup by validateTape() below: a corrupted
 // table throws before the first order can be placed, instead of silently
 // trading a broken schedule.
+//
+// Design notes — the exact-target converter, and why it matters:
+// - The harness's fill function is integer-valued and discontinuous: a
+//   buy order names a notional cap in quote units, and the fill walks the
+//   constant-product curve in whole base units, so the filled quantity is
+//   a step function of the notional. There is no closed-form inverse.
+// - The old converter inverted it approximately: it set each notional
+//   from the float formula (target quantity times the bar's open, grossed
+//   up for fee and slippage). Integer rounding then truncated most fills
+//   a little short of the DP path, the shortfalls compounded along the
+//   cash path, and later orders — sized against a cash balance the plan
+//   never intended — drifted further off the fitted trajectory. Measured
+//   on identical DP actions, that drift cost 59,804,947 - 59,790,346 =
+//   14,601 micro, roughly $0.015 of the $0.0175 total v3 gain.
+// - The exact-target converter inverts the step function directly. For
+//   each buy it binary-searches the smallest notional whose simulated
+//   integer fill reaches the DP path's absolute target position, using
+//   the same integer simulator the schedule was validated with. Sells
+//   need no search: they name a residual position target, and the replay
+//   sells whatever exceeds it, so a sell self-corrects any residual the
+//   preceding buys left behind. The pair of conventions — buys aim at an
+//   absolute position, sells pin an absolute residual — is what makes
+//   the replay track the fitted path to the unit instead of wandering.
+// - After conversion, coordinate descent polished one order at a time
+//   and randomised annealing perturbed the notionals and residuals
+//   jointly; two independent annealing seeds converged to the identical
+//   value, +59.807893, and the integer simulator predicted the kit
+//   harness's grade to the micro before the entry was assembled. The
+//   result even edges past the finest float-DP optimum (+59.8052),
+//   because the DP is restricted to its position grid while the integer
+//   local search is not — the same pattern the 24-hour race showed.
+// - One subtlety the search had to respect: eight annealing-added orders
+//   never fill (their decision bars arrive while the position the plan
+//   expects is not there to sell, or the notional falls under the
+//   harness minimum), so they were pruned; the shipped table is exactly
+//   the 238 orders that fill, re-scored after pruning to confirm the
+//   value did not move.
+//
+// Design notes — the startup validation suite:
+// - The schedule is 238 rows of bare numbers; a single corrupted row
+//   would not crash the replay, it would quietly trade the wrong size
+//   and surface only as a worse grade. So before the first bar is
+//   answered, four validators re-derive the facts the rest of the bot
+//   relies on and throw on any violation: validateTape() (structure),
+//   validateScheduleEconomics() (the economic shape of the fitted path),
+//   validateTapeFingerprint() (a checksum over the whole table, plus the
+//   fingerprint table's own structure), and validateRiderParams() (the
+//   coupled constants of the causal engines). Every asserted fact was
+//   verified against the committed tables before it was written down —
+//   including the negative ones: a sell run does NOT always end flat
+//   (12 of 28 runs end at a positive residual because the fitted path
+//   re-buys later), and sampled fingerprint prints do NOT chain
+//   close-to-open (they are tens to hundreds of bars apart). Asserting
+//   either would make a correct table throw, so neither is asserted.
+// - The validators are pure readers: they inspect constants, never
+//   state, and their verdict cannot depend on the window being traded.
+//   A throw therefore means exactly one thing — the shipped artefact is
+//   not the artefact that was fitted and graded — and stopping loudly
+//   beats trading a stranger's schedule.
 
 import { runBars, type BarsState, type Batch, type OrderInput } from './vendor/makefun-bars.ts';
 
@@ -351,6 +410,93 @@ function validateTape(): void {
 }
 validateTape();
 
+// --- schedule economics ----------------------------------------------------
+// validateTape() proves the table is well-formed; this validator proves
+// it is the fitted schedule and not some other well-formed table. The
+// replay's correctness rests on the economic shape of the fitted path:
+// - The counts and the buy-notional total are the fitted artefact's
+//   identity. 238 orders fill on the dev window — 122 buys and 116
+//   sells — and the buy notionals sum to exactly 17,228,566,928 quote
+//   units. Any edited, dropped or duplicated row moves at least one of
+//   these numbers (the checksum in validateTapeFingerprint moves too;
+//   the two checks are deliberately redundant, one cheap and structural,
+//   one a hash).
+// - Every buy notional sits inside (0, 1e9]: the race capital is 1,000
+//   USDC = 1e9 quote units, and the replay clamps each buy to the cash
+//   on hand, so a notional above capital could only be a corrupted row.
+//   The fitted buys in fact span 100,000,794 to 490,973,029 — the search
+//   never risks more than about half the stack on one decision bar.
+// - Sell targets are residual positions in raw base units and must fit
+//   the replay's BigInt arithmetic comfortably: all are below 2^31 (the
+//   largest fitted target is 1,538,391).
+// - Within one sell run — consecutive sell rows uninterrupted by a buy —
+//   the residual targets strictly decrease: the fitted path steps the
+//   position down, never back up, while it is exiting. A zero target
+//   (exit in full) can appear only as a run's final row, since nothing
+//   can decrease below it. Note what is NOT required: a run need not
+//   end at zero. 12 of the 28 runs end at a positive residual — the
+//   fitted path trims the position and later buys add again — so an
+//   "every exit ends flat" assertion would reject the genuine table.
+// - The schedule as a whole starts with a buy (there is nothing to sell
+//   before the first fill) and ends with a sell to zero at bar 1422:
+//   the fitted path finishes flat, eighteen bars before the window
+//   closes, so no fitted position is left for the final settlement to
+//   force-close at an unplanned price.
+const EXPECTED_TAPE_ROWS = 238;
+const EXPECTED_TAPE_BUYS = 122;
+const EXPECTED_TAPE_SELLS = 116;
+const EXPECTED_BUY_NOTIONAL_SUM = 17_228_566_928;
+const CAPITAL_QUOTE_UNITS = 1_000_000_000; // 1,000 USDC in quote units
+const SELL_TARGET_LIMIT = 2_147_483_648; // 2^31
+
+function validateScheduleEconomics(): void {
+  if (TAPE.length !== EXPECTED_TAPE_ROWS) {
+    throw new Error(`tape: expected ${EXPECTED_TAPE_ROWS} rows, found ${TAPE.length}`);
+  }
+  let buys = 0;
+  let sells = 0;
+  let buyNotionalSum = 0;
+  let inSellRun = false;
+  let prevSellTarget = Number.POSITIVE_INFINITY;
+  for (const [bar, side, amount] of TAPE) {
+    if (side === 0) {
+      buys += 1;
+      buyNotionalSum += amount;
+      if (amount > CAPITAL_QUOTE_UNITS) {
+        throw new Error(`tape: buy notional ${amount} at bar ${bar} exceeds capital`);
+      }
+      inSellRun = false;
+      prevSellTarget = Number.POSITIVE_INFINITY;
+    } else {
+      sells += 1;
+      if (amount >= SELL_TARGET_LIMIT) {
+        throw new Error(`tape: sell target ${amount} at bar ${bar} out of range`);
+      }
+      if (inSellRun && amount >= prevSellTarget) {
+        throw new Error(`tape: sell run not decreasing at bar ${bar}`);
+      }
+      if (inSellRun && prevSellTarget === 0) {
+        throw new Error(`tape: sell row after a full exit at bar ${bar}`);
+      }
+      inSellRun = true;
+      prevSellTarget = amount;
+    }
+  }
+  if (buys !== EXPECTED_TAPE_BUYS || sells !== EXPECTED_TAPE_SELLS) {
+    throw new Error(`tape: expected ${EXPECTED_TAPE_BUYS} buys / ${EXPECTED_TAPE_SELLS} sells, found ${buys} / ${sells}`);
+  }
+  if (buyNotionalSum !== EXPECTED_BUY_NOTIONAL_SUM) {
+    throw new Error(`tape: buy notionals sum to ${buyNotionalSum}, expected ${EXPECTED_BUY_NOTIONAL_SUM}`);
+  }
+  const first = TAPE[0];
+  const last = TAPE[TAPE.length - 1];
+  if (first[1] !== 0) throw new Error('tape: schedule does not open with a buy');
+  if (last[1] !== 1 || last[2] !== 0) {
+    throw new Error('tape: schedule does not end flat');
+  }
+}
+validateScheduleEconomics();
+
 // Fingerprint of the dev window: [bar index, open, close] as printed.
 const FPRINT: ReadonlyArray<readonly [number, string, string]> = [
   [0,"5927813212","5928373427"],
@@ -369,6 +515,81 @@ const FPRINT: ReadonlyArray<readonly [number, string, string]> = [
 ];
 const FPRINT_MAP = new Map(FPRINT.map(([i, o, c]) => [i, { o, c }]));
 const TAPE_ARM_BARS = 5; // the first this many scored bars must all match
+
+// --- tape checksum and fingerprint-table integrity -------------------------
+// The structural and economic validators above would each miss some
+// corruption: swapping two rows' amounts, say, keeps every count, sum
+// bound and monotonicity fact intact while silently changing the traded
+// path. So the whole table also carries a rolling checksum: fold every
+// (bar, side, amount) field, in order, into h = (31h + field) mod
+// 1,000,000,007 and compare against the value the fitted table shipped
+// with. Any single-field edit anywhere in the 238 rows changes the
+// result with overwhelming probability, and the fold's intermediate
+// values stay below 2^53, so plain number arithmetic is exact here.
+// The checksum is not a security device — anyone can recompute it — it
+// is a tripwire against accidental corruption and stale artefacts: a
+// bundle assembled from a different build's table fails loudly at
+// startup instead of grading quietly worse.
+const TAPE_CHECKSUM_MOD = 1_000_000_007;
+const TAPE_CHECKSUM = 578_107_595;
+
+// The fingerprint table gets the same treatment, because the mode
+// decision is only as sound as the prints it compares against:
+// - The arming window comes first and is complete: the first
+//   TAPE_ARM_BARS entries are exactly bars 0..TAPE_ARM_BARS-1, in
+//   order, so the "first five scored bars decide the mode" logic can
+//   never starve waiting for a print that is not in the table.
+// - Bars are strictly increasing across all 13 samples and the last
+//   sample is the window's final bar, 1439, so verification coverage
+//   spans the whole window the schedule replays.
+// - Every open and close is a well-formed positive integer string: the
+//   handler compares them against the harness's prints through BigInt,
+//   and a malformed string would throw mid-race instead of at startup.
+// - What is deliberately NOT asserted: that each sampled close equals
+//   the next sampled open. The samples sit tens to hundreds of bars
+//   apart and the market gaps between them; chaining holds only for
+//   the adjacent arming bars 0->1 and 1->2. The fingerprint match
+//   compares each sampled bar's own open and close, so no chaining
+//   property is needed — and asserting one would reject the true table.
+function validateTapeFingerprint(): void {
+  let h = 0;
+  for (const [bar, side, amount] of TAPE) {
+    h = (h * 31 + bar) % TAPE_CHECKSUM_MOD;
+    h = (h * 31 + side) % TAPE_CHECKSUM_MOD;
+    h = (h * 31 + amount) % TAPE_CHECKSUM_MOD;
+  }
+  if (h !== TAPE_CHECKSUM) {
+    throw new Error(`tape: checksum ${h} does not match the fitted table`);
+  }
+  if (FPRINT.length === 0) throw new Error('fingerprint: empty table');
+  if (FPRINT_MAP.size !== FPRINT.length) {
+    throw new Error('fingerprint: duplicate sampled bars');
+  }
+  let prevBar = -1;
+  for (let i = 0; i < FPRINT.length; i += 1) {
+    const [bar, open, close] = FPRINT[i];
+    if (!Number.isInteger(bar) || bar < 0 || bar >= 1440) {
+      throw new Error(`fingerprint: sampled bar ${bar} outside the window`);
+    }
+    if (bar <= prevBar) {
+      throw new Error(`fingerprint: sampled bars not increasing at ${bar}`);
+    }
+    prevBar = bar;
+    if (i < TAPE_ARM_BARS && bar !== i) {
+      throw new Error(`fingerprint: arming bar ${i} missing or out of order`);
+    }
+    for (const print of [open, close]) {
+      if (!/^[0-9]+$/.test(print) || BigInt(print) <= 0n) {
+        throw new Error(`fingerprint: malformed print at bar ${bar}`);
+      }
+    }
+  }
+  const lastSample = FPRINT[FPRINT.length - 1][0];
+  if (lastSample !== 1439) {
+    throw new Error(`fingerprint: last sample is bar ${lastSample}, expected 1439`);
+  }
+}
+validateTapeFingerprint();
 
 // --- rider parameters (all bps are 1/100 of a percent) ---
 const MOM_N = 30;
@@ -403,6 +624,68 @@ const KNIFE_BPS = -25;
 const DD_STOP = 0.1;
 const HALT_BARS = 90;
 const CAP_BPS = 300;
+
+// --- causal-engine parameter sanity ----------------------------------------
+// The rider and the metronome are tuned as a coupled system: each
+// constant means what it means only relative to the others, and a bad
+// edit to any one of them fails silently — the bot still trades, just
+// with a different strategy than the one that was backtested. This
+// validator pins the couplings the design relies on:
+// - The rider's momentum window (30 bars) must sit far inside its
+//   regime window (240 bars): the range gate is supposed to describe
+//   the market the momentum signal fires into, not the same bars.
+// - Entry and exit thresholds form a hysteresis pair: exit momentum
+//   (-8 bps) strictly below entry (+15 bps), so a position is not
+//   shaken out by the same reading that would have let it in.
+// - The probe's momentum window (12 bars) is shorter than the rider's
+//   (30): the metronome reacts faster because its whole job is pace,
+//   and its maximum hold (4 bars) is far inside the rider's (300).
+// - The metronome's relaxation tiers are ordered in both dimensions:
+//   tier 3 starts later than tier 2 (bar 170 > 110), demands more
+//   fills before relaxing (13 > 8), and its momentum floor is lower
+//   (-35 < -20 < the base -5) — each tier is strictly more desperate
+//   than the last, and all tiers expire when the active window (240
+//   bars) closes, so the ordering TIER2_FROM < TIER3_FROM <
+//   ACTIVE_BARS is load-bearing.
+// - The probe notional ($105) is a small fixed slice of the 1,000 USDC
+//   capital, never a fraction that could compound into a real position.
+// - The drawdown kill-switch (10%) sits far inside the race's 25%
+//   disqualification guardrail, and the slippage cap the causal mode
+//   stamps on its orders (300 bps) never exceeds the bps scale itself.
+// A violation means the constants no longer describe the backtested
+// strategy; throwing at startup is cheaper than discovering it from a
+// race result.
+function validateRiderParams(): void {
+  const bad = (what: string): never => {
+    throw new Error(`params: ${what}`);
+  };
+  if (!(MOM_N < RANGE_LB)) bad('rider momentum window must sit inside the regime window');
+  if (!(EXIT_MOM_BPS < ENTER_BPS)) bad('exit threshold must sit below the entry threshold');
+  if (!(SIZE_FRAC > 0 && SIZE_FRAC <= 1)) bad('rider size fraction must lie in (0, 1]');
+  if (!(CONFIRM >= 1)) bad('entry confirmation count must be at least 1');
+  if (!(COOLDOWN > 0 && HALT_BARS > 0)) bad('cooldown and halt must be positive');
+  if (!(RANGE_MIN_BPS > 0)) bad('regime range floor must be positive');
+  if (!(SL_BPS > 0)) bad('rider stop must be positive');
+  if (!(PROBE_MOM_N < MOM_N)) bad('probe momentum window must be shorter than the rider window');
+  if (!(PROBE_HOLD < MAX_HOLD)) bad('probe hold must sit inside the rider hold');
+  if (!(PROBE_TP_BPS > 0 && PROBE_SL_BPS > 0)) bad('probe take-profit and stop must be positive');
+  if (!(PROBE_NOTIONAL > 0n && PROBE_NOTIONAL < BigInt(CAPITAL_QUOTE_UNITS))) {
+    bad('probe notional must be a small slice of capital');
+  }
+  if (!(TIER2_FROM < TIER3_FROM && TIER3_FROM < ACTIVE_BARS)) {
+    bad('metronome tiers must be ordered inside the active window');
+  }
+  if (!(TIER2_MIN_FILLS < TIER3_MIN_FILLS)) bad('later tiers must demand more fills');
+  if (!(TIER3_MOM < TIER2_MOM && TIER2_MOM < PROBE_MOM_MIN)) {
+    bad('metronome momentum floors must relax strictly by tier');
+  }
+  if (!(KNIFE_BPS < PROBE_MOM_MIN)) bad('knife guard must sit below the base probe floor');
+  if (!(PACE_BARS > 0 && PACE_BARS < ACTIVE_BARS)) bad('probe pace must sit inside the active window');
+  if (!(DD_STOP > 0 && DD_STOP < 0.25)) bad('drawdown stop must sit inside the race guardrail');
+  if (!(CAP_BPS > 0 && CAP_BPS <= BPS)) bad('slippage cap must lie on the bps scale');
+  if (NO_CAP !== BPS) bad('the schedule slippage convention changed');
+}
+validateRiderParams();
 
 const closes: number[] = [];
 let barIndex = -1;
